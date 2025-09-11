@@ -6,6 +6,10 @@
 (define-constant err-already-registered (err u104))
 (define-constant err-not-registered (err u105))
 
+(define-constant err-invalid-rating (err u106))
+(define-constant err-no-purchase-history (err u107))
+(define-constant err-rating-exists (err u108))
+
 (define-data-var token-name (string-ascii 32) "FarmToken")
 (define-data-var token-symbol (string-ascii 10) "FARM")
 (define-data-var total-supply uint u0)
@@ -173,3 +177,83 @@
     (ok true)))
 
 
+
+(define-map vendor-ratings { vendor: principal, customer: principal } {
+  rating: uint,
+  timestamp: uint,
+  purchase-id: uint
+})
+
+(define-map vendor-rating-stats principal {
+  total-ratings: uint,
+  rating-sum: uint,
+  average-rating: uint
+})
+
+(define-private (has-purchased-from (customer principal) (vendor principal))
+  (let ((purchase-count u0))
+    (fold check-purchase-match 
+      (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) 
+      { customer: customer, vendor: vendor, found: false })))
+
+(define-private (check-purchase-match (purchase-id uint) (acc { customer: principal, vendor: principal, found: bool }))
+  (if (get found acc)
+    acc
+    (match (map-get? purchases purchase-id)
+      purchase-data 
+        (if (and (is-eq (get buyer purchase-data) (get customer acc))
+                 (is-eq (get vendor purchase-data) (get vendor acc)))
+          (merge acc { found: true })
+          acc)
+      acc)))
+
+(define-public (rate-vendor (vendor principal) (rating uint) (purchase-id uint))
+  (let (
+    (rating-key { vendor: vendor, customer: tx-sender })
+    (existing-rating (map-get? vendor-ratings rating-key))
+    (purchase-data (unwrap! (map-get? purchases purchase-id) err-no-purchase-history))
+    (vendor-stats (default-to { total-ratings: u0, rating-sum: u0, average-rating: u0 } 
+                               (map-get? vendor-rating-stats vendor)))
+  )
+    (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+    (asserts! (is-none existing-rating) err-rating-exists)
+    (asserts! (is-eq (get buyer purchase-data) tx-sender) err-no-purchase-history)
+    (asserts! (is-eq (get vendor purchase-data) vendor) err-no-purchase-history)
+    
+    (map-set vendor-ratings rating-key {
+      rating: rating,
+      timestamp: stacks-block-height,
+      purchase-id: purchase-id
+    })
+    
+    (let (
+      (new-total (+ (get total-ratings vendor-stats) u1))
+      (new-sum (+ (get rating-sum vendor-stats) rating))
+      (new-average (/ new-sum new-total))
+    )
+      (map-set vendor-rating-stats vendor {
+        total-ratings: new-total,
+        rating-sum: new-sum,
+        average-rating: new-average
+      }))
+    
+    (ok rating)))
+
+(define-read-only (get-vendor-rating (vendor principal))
+  (map-get? vendor-rating-stats vendor))
+
+(define-read-only (get-customer-rating (vendor principal) (customer principal))
+  (map-get? vendor-ratings { vendor: vendor, customer: customer }))
+
+(define-read-only (get-vendor-reputation (vendor principal))
+  (let ((stats (map-get? vendor-rating-stats vendor)))
+    (match stats
+      rating-data (ok {
+        average: (get average-rating rating-data),
+        total: (get total-ratings rating-data),
+        reputation-score: (* (get average-rating rating-data) 
+                           (if (<= (get total-ratings rating-data) u10) 
+                               (get total-ratings rating-data) 
+                               u10))
+      })
+      (ok { average: u0, total: u0, reputation-score: u0 }))))
