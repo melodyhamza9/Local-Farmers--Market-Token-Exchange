@@ -10,6 +10,11 @@
 (define-constant err-no-purchase-history (err u107))
 (define-constant err-rating-exists (err u108))
 
+(define-constant err-already-disputed (err u109))
+(define-constant err-not-in-escrow (err u110))
+(define-constant err-unauthorized-resolution (err u111))
+(define-constant err-invalid-dispute-status (err u112))
+
 (define-data-var token-name (string-ascii 32) "FarmToken")
 (define-data-var token-symbol (string-ascii 10) "FARM")
 (define-data-var total-supply uint u0)
@@ -257,3 +262,101 @@
                                u10))
       })
       (ok { average: u0, total: u0, reputation-score: u0 }))))
+
+
+(define-map escrow-purchases uint {
+  buyer: principal,
+  vendor: principal,
+  amount: uint,
+  product: (string-ascii 100),
+  timestamp: uint,
+  in-escrow: bool
+})
+
+(define-map disputes uint {
+  purchase-id: uint,
+  reason: (string-ascii 200),
+  filed-at: uint,
+  vendor-response: (optional (string-ascii 200)),
+  resolved: bool,
+  resolution: (optional (string-ascii 10))
+})
+
+(define-data-var next-escrow-id uint u1)
+
+(define-public (purchase-with-escrow (vendor principal) (amount uint) (product (string-ascii 100)))
+  (let (
+    (vendor-info (unwrap! (map-get? vendors vendor) err-vendor-not-found))
+    (buyer-balance (get-balance tx-sender))
+    (escrow-id (var-get next-escrow-id))
+  )
+    (asserts! (get active vendor-info) err-vendor-not-found)
+    (asserts! (>= buyer-balance amount) err-insufficient-balance)
+    (asserts! (> amount u0) err-invalid-amount)
+    
+    (set-balance tx-sender (- buyer-balance amount))
+    
+    (map-set escrow-purchases escrow-id {
+      buyer: tx-sender,
+      vendor: vendor,
+      amount: amount,
+      product: product,
+      timestamp: stacks-block-height,
+      in-escrow: true
+    })
+    
+    (var-set next-escrow-id (+ escrow-id u1))
+    (ok escrow-id)))
+
+(define-public (file-dispute (escrow-id uint) (reason (string-ascii 200)))
+  (let ((escrow-data (unwrap! (map-get? escrow-purchases escrow-id) err-not-in-escrow)))
+    (asserts! (is-eq (get buyer escrow-data) tx-sender) err-unauthorized-resolution)
+    (asserts! (get in-escrow escrow-data) err-not-in-escrow)
+    (asserts! (is-none (map-get? disputes escrow-id)) err-already-disputed)
+    
+    (map-set disputes escrow-id {
+      purchase-id: escrow-id,
+      reason: reason,
+      filed-at: stacks-block-height,
+      vendor-response: none,
+      resolved: false,
+      resolution: none
+    })
+    (ok true)))
+
+(define-public (respond-to-dispute (escrow-id uint) (response (string-ascii 200)))
+  (let (
+    (escrow-data (unwrap! (map-get? escrow-purchases escrow-id) err-not-in-escrow))
+    (dispute-data (unwrap! (map-get? disputes escrow-id) err-invalid-dispute-status))
+  )
+    (asserts! (is-eq (get vendor escrow-data) tx-sender) err-unauthorized-resolution)
+    (asserts! (not (get resolved dispute-data)) err-invalid-dispute-status)
+    
+    (map-set disputes escrow-id (merge dispute-data { vendor-response: (some response) }))
+    (ok true)))
+
+(define-public (resolve-dispute (escrow-id uint) (favor-buyer bool))
+  (let (
+    (escrow-data (unwrap! (map-get? escrow-purchases escrow-id) err-not-in-escrow))
+    (dispute-data (unwrap! (map-get? disputes escrow-id) err-invalid-dispute-status))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (get in-escrow escrow-data) err-not-in-escrow)
+    (asserts! (not (get resolved dispute-data)) err-invalid-dispute-status)
+    
+    (if favor-buyer
+      (set-balance (get buyer escrow-data) (+ (get-balance (get buyer escrow-data)) (get amount escrow-data)))
+      (set-balance (get vendor escrow-data) (+ (get-balance (get vendor escrow-data)) (get amount escrow-data))))
+    
+    (map-set escrow-purchases escrow-id (merge escrow-data { in-escrow: false }))
+    (map-set disputes escrow-id (merge dispute-data { 
+      resolved: true, 
+      resolution: (some (if favor-buyer "buyer" "vendor"))
+    }))
+    (ok true)))
+
+(define-read-only (get-escrow-purchase (escrow-id uint))
+  (map-get? escrow-purchases escrow-id))
+
+(define-read-only (get-dispute (escrow-id uint))
+  (map-get? disputes escrow-id))
