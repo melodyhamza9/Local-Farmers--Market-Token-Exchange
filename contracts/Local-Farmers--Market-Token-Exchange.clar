@@ -15,6 +15,10 @@
 (define-constant err-unauthorized-resolution (err u111))
 (define-constant err-invalid-dispute-status (err u112))
 
+(define-constant err-insufficient-stake (err u113))
+(define-constant err-subscription-active (err u114))
+(define-constant err-lock-period-active (err u115))
+
 (define-data-var token-name (string-ascii 32) "FarmToken")
 (define-data-var token-symbol (string-ascii 10) "FARM")
 (define-data-var total-supply uint u0)
@@ -360,3 +364,57 @@
 
 (define-read-only (get-dispute (escrow-id uint))
   (map-get? disputes escrow-id))
+
+(define-map vendor-subscriptions principal {
+  staked-amount: uint,
+  tier: (string-ascii 10),
+  locked-until: uint,
+  started-at: uint
+})
+
+(define-public (stake-for-tier (amount uint) (lock-days uint))
+  (let (
+    (vendor-info (unwrap! (map-get? vendors tx-sender) err-not-registered))
+    (current-balance (get-balance tx-sender))
+    (existing-sub (map-get? vendor-subscriptions tx-sender))
+    (tier (if (>= amount u1000) "gold" (if (>= amount u500) "silver" "bronze")))
+    (lock-blocks (if (is-eq lock-days u90) u12960 (if (is-eq lock-days u60) u8640 u4320)))
+  )
+    (asserts! (is-none existing-sub) err-subscription-active)
+    (asserts! (>= current-balance amount) err-insufficient-balance)
+    (asserts! (>= amount u100) err-insufficient-stake)
+    (asserts! (or (is-eq lock-days u30) (or (is-eq lock-days u60) (is-eq lock-days u90))) err-invalid-amount)
+    
+    (set-balance tx-sender (- current-balance amount))
+    (map-set vendor-subscriptions tx-sender {
+      staked-amount: amount,
+      tier: tier,
+      locked-until: (+ stacks-block-height lock-blocks),
+      started-at: stacks-block-height
+    })
+    (ok tier)))
+
+(define-public (unstake-subscription)
+  (let (
+    (sub-data (unwrap! (map-get? vendor-subscriptions tx-sender) err-not-registered))
+    (staked-amount (get staked-amount sub-data))
+    (locked-until (get locked-until sub-data))
+  )
+    (asserts! (>= stacks-block-height locked-until) err-lock-period-active)
+    
+    (set-balance tx-sender (+ (get-balance tx-sender) staked-amount))
+    (map-delete vendor-subscriptions tx-sender)
+    (ok staked-amount)))
+
+(define-read-only (get-vendor-subscription (vendor principal))
+  (map-get? vendor-subscriptions vendor))
+
+(define-read-only (get-vendor-tier (vendor principal))
+  (match (map-get? vendor-subscriptions vendor)
+    sub-data (ok (get tier sub-data))
+    (ok "none")))
+
+(define-read-only (is-subscription-active (vendor principal))
+  (match (map-get? vendor-subscriptions vendor)
+    sub-data (ok (< stacks-block-height (get locked-until sub-data)))
+    (ok false)))
